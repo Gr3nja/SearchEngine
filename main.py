@@ -520,6 +520,16 @@ def display_results(pages, keywords):
     # スコアが0.5を超えるもののみをフィルタリング
     filtered_pages = [p for p in pages if p.get('_score', 0) > 0.5]
     
+    if not filtered_pages:
+        print(f"スコア > 0.5の結果はありません。\n")
+        print("全結果（トップ10）:")
+        for i, page in enumerate(pages[:10], 1):
+            title = page.get('title', '(no title)')[:60]
+            url = page.get('url', '')[:80]
+            score = page.get('_score', 0)
+            print(f"[{i:2d}] {title:<60} | Score: {score:.2f} | {url}")
+        return
+    
     count = 0
     for page in filtered_pages:
         if count >= 50:
