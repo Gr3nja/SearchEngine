@@ -5,6 +5,7 @@ import time
 import ssl
 import subprocess
 import os
+from collections import deque
 
 from urllib.parse import (
     urljoin,
@@ -27,33 +28,17 @@ if sys.platform == "win32":
         asyncio.WindowsSelectorEventLoopPolicy()
     )
 
-    # 子プロセスでは再生成しない
-    if os.environ.get("CRAWLER_CHILD") != "1":
-
-        env = os.environ.copy()
-        env["CRAWLER_CHILD"] = "1"
-
-        subprocess.Popen(
-            ["cmd", "/k", sys.executable, __file__],
-            env=env,
-            creationflags=subprocess.CREATE_NEW_CONSOLE
-        )
-
-        sys.exit()
-
 # =========================================================
 # 設定
 # =========================================================
 SEED_URLS = [
-    "https://zenn.dev/",
-    "https://qiita.com/",
-    "https://github.com/",
-    "https://ja.wikipedia.org/",
-    "https://note.com/",
+
+"https://www.bbc.com/news",
+"https://time.com",
 ]
 
-MAX_PAGES = 60
-MAX_DEPTH = 1
+MAX_PAGES = 300
+MAX_DEPTH = 3
 MAX_CONCURRENT = 10
 MAX_LINKS = 10
 TIMEOUT = 8
@@ -169,30 +154,6 @@ def is_valid_url(url: str) -> bool:
         return False
 
 
-# =========================================================
-# 検索URL生成
-# =========================================================
-def generate_search_urls(keywords):
-
-    q = quote(" ".join(keywords))
-
-    return [
-
-        # DuckDuckGo HTML版
-        f"https://html.duckduckgo.com/html/?q={q}",
-
-        # GitHub
-        f"https://github.com/search?q={q}",
-
-        # Qiita
-        f"https://qiita.com/search?q={q}",
-
-        # Zenn
-        f"https://zenn.dev/search?q={q}",
-
-        # Wikipedia
-        f"https://ja.wikipedia.org/w/index.php?search={q}",
-    ]
 
 
 # =========================================================
@@ -250,9 +211,21 @@ async def fetch(session, url):
 
 
 # =========================================================
+# プログレスバー
+# =========================================================
+def show_progress(current, total, pps=0):
+    """シンプルなプログレスバーを表示"""
+    bar_length = 40
+    filled = int(bar_length * current / total) if total > 0 else 0
+    bar = '█' * filled + '░' * (bar_length - filled)
+    percentage = int(100 * current / total) if total > 0 else 0
+    print(f"\r[{bar}] {current}/{total} ({percentage}%) {pps:.1f} p/s", end='', flush=True)
+
+
+# =========================================================
 # Crawl
 # =========================================================
-async def crawl_async(keywords):
+async def crawl_async(keywords, status_writer=None):
 
     visited = set()
     visited_lock = asyncio.Lock()
@@ -263,21 +236,79 @@ async def crawl_async(keywords):
 
     stop_event = asyncio.Event()
 
-    queue = asyncio.Queue()
+    q = quote(" ".join(keywords))
+    seed_urls = [s.format(q=q) if "{q}" in s else s for s in SEED_URLS]
 
-    # -----------------------------------------
-    # 初期URL
-    # -----------------------------------------
-    seed_urls = (
-        SEED_URLS
-        + generate_search_urls(keywords)
-    )
+    # シードごとにキューを分け、ラウンドロビンで消化する
+    seed_queues = {
+        i: deque()
+        for i in range(len(seed_urls))
+    }
 
-    for s in seed_urls:
-        await queue.put((
+    seed_order = deque(range(len(seed_urls)))
+    pending = 0
+    unfinished_tasks = 0
+    queue_not_empty = asyncio.Condition()
+
+    async def put_item(item, seed_id):
+        nonlocal pending, unfinished_tasks
+        async with queue_not_empty:
+            seed_queues[seed_id].append(item)
+            pending += 1
+            unfinished_tasks += 1
+            queue_not_empty.notify()
+
+    async def get_item():
+        nonlocal pending
+        async with queue_not_empty:
+            while pending == 0 and not stop_event.is_set():
+                await queue_not_empty.wait()
+
+            if pending == 0:
+                raise asyncio.CancelledError
+
+            for _ in range(len(seed_order)):
+                sid = seed_order[0]
+                if seed_queues[sid]:
+                    item = seed_queues[sid].popleft()
+                    seed_order.rotate(-1)
+                    pending -= 1
+                    return item
+                seed_order.rotate(-1)
+
+            return await get_item()
+
+    async def task_done():
+        nonlocal unfinished_tasks
+        async with queue_not_empty:
+            unfinished_tasks -= 1
+            if unfinished_tasks <= 0:
+                unfinished_tasks = 0
+                queue_not_empty.notify_all()
+
+    async def join_queue():
+        async with queue_not_empty:
+            while unfinished_tasks > 0:
+                await queue_not_empty.wait()
+
+    async def clear_pending_items():
+        nonlocal pending, unfinished_tasks
+        async with queue_not_empty:
+            total_cleared = 0
+            for q in seed_queues.values():
+                total_cleared += len(q)
+                q.clear()
+            pending = 0
+            unfinished_tasks = max(0, unfinished_tasks - total_cleared)
+            if unfinished_tasks == 0:
+                queue_not_empty.notify_all()
+
+    for i, s in enumerate(seed_urls):
+        await put_item((
             normalize_url(s),
-            0
-        ))
+            0,
+            i
+        ), i)
 
     # -----------------------------------------
     # SSL
@@ -312,27 +343,12 @@ async def crawl_async(keywords):
 
             while not stop_event.is_set():
 
-                # ---------------------------------
-                # queue待機
-                # ---------------------------------
-                # get を呼んだかどうか。キャンセル時に task_done() を誤呼び出ししないためのフラグ。
-                got = False
+                try:
+                    url, depth, seed_id = await get_item()
+                except asyncio.CancelledError:
+                    return
 
                 try:
-                    try:
-                        url, depth = await asyncio.wait_for(
-                            queue.get(),
-                            timeout=1
-                        )
-
-                        got = True
-
-                    except asyncio.TimeoutError:
-                        continue
-
-                    except asyncio.CancelledError:
-                        return
-
                     url = normalize_url(url)
 
                     # -----------------------------
@@ -399,62 +415,47 @@ async def crawl_async(keywords):
 
                     pps = len(results) / elapsed
 
-                    print(
-                        f"[{len(results):3d}/{MAX_PAGES}] "
-                        f"[{score:.2f}] "
-                        f"{title[:50]:50} "
-                        f"{pps:.1f} p/s"
-                    )
+                    # プログレスバー表示のみ
+                    show_progress(len(results), MAX_PAGES, pps)
+
+                    if status_writer:
+                        try:
+                            status_writer.write(f"STATUS {len(results)}/{MAX_PAGES} {pps:.1f}\n".encode())
+                            await status_writer.drain()
+                        except Exception:
+                            pass
 
                     # -----------------------------
                     # 最大到達
                     # -----------------------------
                     if len(results) >= MAX_PAGES:
-
                         stop_event.set()
-
-                        # queueを空にする
-                        while not queue.empty():
-
-                            try:
-                                queue.get_nowait()
-                                queue.task_done()
-
-                            except:
-                                break
-
+                        await clear_pending_items()
                         return
 
                     # -----------------------------
                     # 深掘り
                     # -----------------------------
                     if depth < MAX_DEPTH:
-
                         for link in parser.links[:MAX_LINKS]:
-
                             if stop_event.is_set():
                                 break
 
                             nl = normalize_url(link)
 
                             if is_valid_url(nl):
-
                                 async with visited_lock:
-
                                     if nl in visited:
                                         continue
 
-                                await queue.put((
+                                await put_item((
                                     nl,
-                                    depth + 1
-                                ))
+                                    depth + 1,
+                                    seed_id
+                                ), seed_id)
 
                 finally:
-                    if got:
-                        try:
-                            queue.task_done()
-                        except Exception:
-                            pass
+                    await task_done()
 
         # =====================================
         # Worker起動
@@ -467,18 +468,13 @@ async def crawl_async(keywords):
         ]
 
         # =====================================
-        # 完了待機
+        # 完了待機: キュー内のすべてのタスクが完了するまで待機する
         # =====================================
-        while not stop_event.is_set():
+        await join_queue()
 
-            if queue.empty():
-                break
+        # Worker 停止
+        stop_event.set()
 
-            await asyncio.sleep(0.1)
-
-        # =====================================
-        # Worker停止
-        # =====================================
         for w in workers:
             w.cancel()
 
@@ -496,12 +492,47 @@ async def crawl_async(keywords):
     # =====================================================
     elapsed = time.time() - start_time
 
+    # プログレスバーをクリア
+    print()
+
     print("\n" + "=" * 70)
     print(f"完了: {len(results)}ページ")
     print(f"時間: {elapsed:.1f}秒")
     print("=" * 70)
 
     return results
+
+
+# =========================================================
+# 結果表示
+# =========================================================
+def display_results(pages, keywords):
+    """見やすくフォーマットされた検索結果を表示"""
+    
+    print("\n" + "=" * 160)
+    print(f"検索結果: {' '.join(keywords)} ({len(pages)}件)")
+    print("=" * 160)
+    
+    if not pages:
+        print("結果なし\n")
+        return
+    
+    # スコアが0.5を超えるもののみをフィルタリング
+    filtered_pages = [p for p in pages if p.get('_score', 0) > 0.5]
+    
+    count = 0
+    for page in filtered_pages:
+        if count >= 50:
+            break
+        
+        count += 1
+        title = page.get('title', '(no title)')[:60]
+        url = page.get('url', '')[:80]
+        score = page.get('_score', 0)
+        
+        print(f"[{count:2d}] {title:<60} | Score: {score:.2f} | {url}")
+    
+    print("=" * 160 + "\n")
 
 
 # =========================================================
@@ -528,30 +559,9 @@ def main():
             print("\n中断されました。")
             return
 
-        # 結果表示
         pages.sort(key=lambda x: x["_score"], reverse=True)
 
-        print("\n")
-        print("=" * 100)
-        print(f"検索結果: {' '.join(keywords)}")
-        print("=" * 100)
-
-        if not pages:
-            print("\n結果なし\n")
-            return
-
-        for i, page in enumerate(pages[:20], 1):
-
-            print(
-                f"\n{i}. "
-                f"[score={page['_score']:.2f}]"
-            )
-
-            print(page["title"]) 
-
-            print(page["url"]) 
-
-        print("\n" + "=" * 100)
+        display_results(pages, keywords)
 
         return
 
@@ -575,27 +585,7 @@ def main():
 
             pages.sort(key=lambda x: x["_score"], reverse=True)
 
-            print("\n")
-            print("=" * 100)
-            print(f"検索結果: {' '.join(keywords)}")
-            print("=" * 100)
-
-            if not pages:
-                print("\n結果なし\n")
-                continue
-
-            for i, page in enumerate(pages[:20], 1):
-
-                print(
-                    f"\n{i}. "
-                    f"[score={page['_score']:.2f}]"
-                )
-
-                print(page["title"])
-
-                print(page["url"])
-
-            print("\n" + "=" * 100)
+            display_results(pages, keywords)
 
         except KeyboardInterrupt:
 
